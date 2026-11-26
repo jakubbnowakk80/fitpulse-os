@@ -1,0 +1,186 @@
+services:
+  # ==========================================
+  # BAZY DANYCH (Database per Service)
+  # ==========================================
+  membership-db:
+    image: postgres:16-alpine
+    container_name: fitpulse-membership-db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${MEMBERSHIP_DB_NAME}
+    ports:
+      - "5433:5432"
+    volumes:
+      - membership_pgdata:/var/lib/postgresql/data
+    networks:
+      - fitpulse_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${MEMBERSHIP_DB_NAME}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  booking-db:
+    image: postgres:16-alpine
+    container_name: fitpulse-booking-db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${BOOKING_DB_NAME}
+    ports:
+      - "5434:5432"
+    volumes:
+      - booking_pgdata:/var/lib/postgresql/data
+    networks:
+      - fitpulse_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${BOOKING_DB_NAME}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  notification-db:
+    image: postgres:16-alpine
+    container_name: fitpulse-notification-db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${NOTIFICATION_DB_NAME}
+    ports:
+      - "5435:5432"
+    volumes:
+      - notification_pgdata:/var/lib/postgresql/data
+    networks:
+      - fitpulse_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${NOTIFICATION_DB_NAME}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ==========================================
+  # BROKER ZDARZEŃ (RabbitMQ + Panel WWW)
+  # ==========================================
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: fitpulse-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS}
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    networks:
+      - fitpulse_net
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ==========================================
+  # MIKROSERWISY (FastAPI / Python 3.12)
+  # ==========================================
+  membership-service:
+    build: ./services/membership-service
+    container_name: fitpulse-membership-service
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@membership-db:5432/${MEMBERSHIP_DB_NAME}
+      RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASS}@rabbitmq:5672/
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY}
+      JWT_ALGORITHM: ${JWT_ALGORITHM}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES}
+    ports:
+      - "8001:8001"
+    depends_on:
+      membership-db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - fitpulse_net
+
+  booking-service:
+    build: ./services/booking-service
+    container_name: fitpulse-booking-service
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@booking-db:5432/${BOOKING_DB_NAME}
+      MEMBERSHIP_SERVICE_URL: http://membership-service:8001
+      RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASS}@rabbitmq:5672/
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY}
+      JWT_ALGORITHM: ${JWT_ALGORITHM}
+    ports:
+      - "8002:8002"
+    depends_on:
+      booking-db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      membership-service:
+        condition: service_started
+    networks:
+      - fitpulse_net
+
+  notification-service:
+    build: ./services/notification-service
+    container_name: fitpulse-notification-service
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@notification-db:5432/${NOTIFICATION_DB_NAME}
+      RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASS}@rabbitmq:5672/
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY}
+      JWT_ALGORITHM: ${JWT_ALGORITHM}
+    ports:
+      - "8003:8003"
+    depends_on:
+      notification-db:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - fitpulse_net
+
+  # ==========================================
+  # BRAMA API (Jedyny publiczny punkt wejścia)
+  # ==========================================
+  api-gateway:
+    build: ./api-gateway
+    container_name: fitpulse-api-gateway
+    environment:
+      MEMBERSHIP_SERVICE_URL: http://membership-service:8001
+      BOOKING_SERVICE_URL: http://booking-service:8002
+      NOTIFICATION_SERVICE_URL: http://notification-service:8003
+      RATE_LIMIT_PER_MIN: 100
+    ports:
+      - "8000:8000"
+    depends_on:
+      - membership-service
+      - booking-service
+      - notification-service
+    networks:
+      - fitpulse_net
+
+  # ==========================================
+  # FRONTEND SPA (React + TypeScript + NGINX)
+  # ==========================================
+  frontend:
+    build: ./frontend
+    container_name: fitpulse-frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - api-gateway
+    networks:
+      - fitpulse_net
+
+volumes:
+  membership_pgdata:
+  booking_pgdata:
+  notification_pgdata:
+  rabbitmq_data:
+
+networks:
+  fitpulse_net:
+    driver: bridge
